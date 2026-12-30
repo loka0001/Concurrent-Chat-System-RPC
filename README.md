@@ -4,6 +4,10 @@ A multi-process chat in Go using the standard library's `net/rpc`. One server pr
 
 No external dependencies.
 
+![A server and two clients: messages, a crashed client being removed, and server shutdown](docs/screenshot.png)
+
+**Why it is worth a look:** once clients are separate processes, they crash, hang and disappear. The interesting part is what the server does then.
+
 ## How it works
 
 ```
@@ -13,16 +17,17 @@ No external dependencies.
  on 127.0.0.1:<random port>
       │  Chat.Join{alice, addr} ───►  dials alice's callback
       │                               stores the session
-      │  Chat.Send{alice, "hi"} ───►  snapshots other clients  ───►  Receiver.Deliver(event)
+      │  Chat.Send{alice, "hi"} ───►  snapshots other clients  ───►  ClientReceiver.Deliver(event)
       │                               broadcasts concurrently        prints "alice: hi"
       │  Chat.Leave{alice}      ───►  closes the callback, tells the others
 ```
 
-- **Two RPC directions.** Clients call `Chat.Join`, `Chat.Send`, `Chat.Users` and `Chat.Leave` on the server. The server calls `Receiver.Deliver` on each client to push `message`, `join` and `leave` events.
+- **Two RPC directions.** Clients call `Chat.Join`, `Chat.Send`, `Chat.Users` and `Chat.Leave` on the server. The server calls `ClientReceiver.Deliver` on each client to push `message`, `join` and `leave` events.
 - **Shared types** live in `shared/`, so both sides agree on argument and event shapes.
-- **Lock, snapshot, release.** The server copies the recipient list under a mutex and sends outside it, so one slow client can't stall the room.
-- **Unique usernames.** A second client with a name already in use is refused.
-- **Graceful exit.** Ctrl+C on the server closes every client connection, and `quit` on a client leaves the room first.
+- **Lock, snapshot, release.** The server copies the recipient list under a mutex and sends outside it, so a slow client never holds the lock. A sender waits at most the delivery timeout.
+- **Failed clients are removed.** A push that fails or takes longer than 2 seconds disconnects that client and tells the room.
+- **Unique one-word usernames.** A name already in use is refused. If its holder no longer answers, the name is freed.
+- **Graceful exit.** `quit` or Ctrl+C on a client leaves the room first. Ctrl+C on the server disconnects every client, and they exit.
 
 ## Run
 
@@ -46,12 +51,29 @@ Each client asks for a username (one word), then accepts these commands:
 | `help` | Show the commands |
 | `quit` / `exit` | Leave the chat and exit |
 
+## Test
+
+```bash
+go test -race ./...
+```
+
+The server tests run real RPC connections over loopback and cover validation, fan-out, a crashed client and a stuck client. CI runs them on every push with `gofmt` and `go vet`.
+
+## Scope
+
+A learning project on one machine: everything listens on `127.0.0.1`, and there is no authentication, so any local RPC caller can send as any user.
+
 ## Layout
 
 ```
-server/main.go   Chat service: sessions, broadcast, shutdown
+server/chat.go   Chat service: sessions, broadcast, eviction
+server/main.go   Listener and shutdown
 client/main.go   Console client and the callback receiver
 shared/types.go  RPC argument, reply and event types
 ```
 
 See also: [Concurrent-Chat-System-Go](https://github.com/loka0001/Concurrent-Chat-System-Go), the single-process version built on goroutines and channels.
+
+## License
+
+[MIT](LICENSE)
