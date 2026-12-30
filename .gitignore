@@ -1,0 +1,3 @@
+*.test
+/server/server
+/client/client
