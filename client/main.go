@@ -31,39 +31,40 @@ type ClientReceiver struct {
 
 func (r *ClientReceiver) Deliver(event shared.Event, _ *struct{}) error {
 	switch event.Kind {
+	case "ping": // liveness check from the server
 	case "message":
 		r.console.Printf("[%s] %s: %s\n", r.username, event.From, event.Text)
-	case "join", "leave":
-		r.console.Printf("[%s] %s\n", r.username, event.Text)
 	default:
 		r.console.Printf("[%s] %s\n", r.username, event.Text)
 	}
 	return nil
 }
 
-func startCallbackServer(receiver *ClientReceiver) (net.Listener, string, error) {
+// startCallbackServer listens for pushes from the chat server. The returned
+// channel is closed when the server's connection goes away.
+func startCallbackServer(receiver *ClientReceiver) (net.Listener, string, <-chan struct{}, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 
 	callbackServer := rpc.NewServer()
 	if err := callbackServer.RegisterName("ClientReceiver", receiver); err != nil {
 		_ = listener.Close()
-		return nil, "", err
+		return nil, "", nil, err
 	}
 
+	gone := make(chan struct{})
 	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			go callbackServer.ServeConn(conn)
+		conn, err := listener.Accept() // only the chat server connects
+		if err != nil {
+			return
 		}
+		callbackServer.ServeConn(conn)
+		close(gone)
 	}()
 
-	return listener, listener.Addr().String(), nil
+	return listener, listener.Addr().String(), gone, nil
 }
 
 func printHelp(console *Console) {
@@ -92,7 +93,7 @@ func main() {
 	}
 
 	receiver := &ClientReceiver{username: username, console: console}
-	callbackListener, callbackAddr, err := startCallbackServer(receiver)
+	callbackListener, callbackAddr, serverGone, err := startCallbackServer(receiver)
 	if err != nil {
 		console.Printf("error: cannot start callback RPC server: %v\n", err)
 		return
@@ -116,37 +117,48 @@ func main() {
 	}
 	console.Printf("%s\n", joinReply)
 
-	var leaveOnce sync.Once
-	leave := func() {
-		leaveOnce.Do(func() {
-			var reply string
-			if err := server.Call("Chat.Leave", shared.LeaveArgs{Username: username}, &reply); err == nil {
-				console.Printf("%s\n", reply)
-			}
-		})
-	}
-	defer leave()
+	// Every way out of the loop below leaves the room first.
+	defer func() {
+		var reply string
+		if err := server.Call("Chat.Leave", shared.LeaveArgs{Username: username}, &reply); err == nil {
+			console.Printf("%s\n", reply)
+		}
+	}()
 
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
 
+	// A read on a terminal cannot be cancelled, so read in a goroutine and
+	// let the command loop watch for signals and server loss too.
+	lines := make(chan string)
 	go func() {
-		<-signals
-		console.Printf("\nLeaving chat...\n")
-		leave()
-		_ = os.Stdin.Close()
+		defer close(lines)
+		for scanner.Scan() {
+			lines <- scanner.Text()
+		}
 	}()
 
 	printHelp(console)
 
 	for {
 		console.Printf("> ")
-		if !scanner.Scan() {
+		var input string
+		select {
+		case <-signals:
+			console.Printf("\nLeaving chat...\n")
 			return
+		case <-serverGone:
+			console.Printf("\nDisconnected by the server.\n")
+			return
+		case next, ok := <-lines:
+			if !ok {
+				return
+			}
+			input = next
 		}
 
-		line := strings.TrimSpace(scanner.Text())
+		line := strings.TrimSpace(input)
 		if line == "" {
 			continue
 		}
@@ -196,7 +208,6 @@ func main() {
 			printHelp(console)
 
 		case "quit", "exit":
-			leave()
 			return
 
 		default:
